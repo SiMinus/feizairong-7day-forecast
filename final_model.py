@@ -12,15 +12,16 @@
     python final_model.py backtest    复现上面的回测(约 10 分钟)
     python final_model.py selfcheck   两个核对: ①「全量训练」和「回测」在同一个截止日给出的预测一样
                                                  ②把日历往后补 7 天，不改变已有日期的特征
-    python final_model.py predict     用截止到最后一天的全部数据训练，预测之后 7 天，结果写到 output/
+    python final_model.py predict     用截止到昨天(可用 --as-of 指定)的数据训练，预测之后 7 天，结果写到 output/
 服务器上每日重训(直接调函数):
     from final_model import predict_next7
-    pred = predict_next7()                    # 默认读 data/ 下的两份明细，也可以用参数指定目录
-    pred = predict_next7("/某个目录/data")
+    pred = predict_next7()                    # 用截止到昨天的数据，预测之后 7 天；默认读 data/ 下的两份明细
+    pred = predict_next7("/某个目录/data")     # 也可以指定目录
+    pred = predict_next7(as_of="2026-11-10")   # 或者指定截止日
 数据:
     pick_raw_2025.tsv、pick_raw.tsv 放在 data/ 下(或用环境变量 PICK_DATA_DIR 指定目录)。
     制表符分隔，列: receive_date, item_code, item_name, actual_qty, stock_unit, customer。
-    第一行数据之前，要把「昨天为止」的明细补全；数据不是到昨天的话 predict 会提醒。
+    每天要把出库明细补到昨天。明细文件一更新，缓存会自动作废、重读。
 """
 import argparse
 import sys
@@ -49,21 +50,27 @@ NW, H = 52, 7
 
 
 # ----------------------------------------------------------------- 数据和特征
-def build_panel(data_dir=None, extend_days=0, stores=None):
+def build_panel(data_dir=None, extend_days=0, stores=None, as_of=None):
     """读两份出库明细 -> 完整日历 x 序列 的矩阵，并造好全部特征(每个特征在第 t 行只用 <= t 的数据)。
+    as_of:     截止日(含)。只用了这一天及以前的数据，日历固定到这一天 —— 每日重训时传昨天。
     extend_days: 把日历往后再补几天(这几天没有数据)。预测「数据之后的日子」时要补 7 天，因为日历特征
                  (未来 7 天放几天假等)要看到窗口里的日期；已有日期的特征不受影响(selfcheck 会核对)。"""
     if data_dir is not None:
         common.DATA = Path(data_dir)
         fx.D = common.DATA
     Lu = fx.load_unit_long()
+    last_data = Lu["ds"].max()
+    if as_of is not None:
+        Lu = Lu[Lu["ds"] <= pd.Timestamp(as_of)]
     P = common.wide(Lu, stores or [STORE] + CHAIN)
-    if extend_days:
-        P = P.reindex(pd.date_range(P.index[0], P.index[-1] + pd.Timedelta(days=extend_days), freq="D"))
+    end = (pd.Timestamp(as_of) if as_of is not None else P.index[-1]) + pd.Timedelta(days=extend_days)
+    if end != P.index[-1]:
+        P = P.reindex(pd.date_range(P.index[0], end, freq="D"))
     pr = common.prep(P)
     pr["F"].update(fx.extra_feats(pr, fx.unit_matrix(Lu, P)))
     x = Lu[Lu["item"].isin(pr["items"])]
     pr["name"] = x.groupby("item")["item_name"].agg(lambda s: s.dropna().mode().iloc[0] if len(s.dropna()) else "")
+    pr["last_data"] = min(last_data, pd.Timestamp(as_of)) if as_of is not None else last_data
     return pr
 
 
@@ -148,13 +155,18 @@ def predict_at(pr, fit, store=STORE):
     })
 
 
-def predict_next7(data_dir=None, seeds=SEEDS, threads=8):
-    """每日重训用这个: 读 data/ 下(或指定目录)的两份明细，用截止到最后一天的数据训练，预测之后 7 天"""
-    pr = build_panel(data_dir, extend_days=H)
-    cutoff = len(pr["idx"]) - H - 1                               # 最后一个有数据的日期
-    last = pr["idx"][cutoff]
-    if last < pd.Timestamp.today().normalize() - pd.Timedelta(days=1):
-        print(f"注意: 数据只到 {last.date()}，不是到昨天。预测的是 {last.date() + pd.Timedelta(days=1)} 之后的 7 天", flush=True)
+def predict_next7(data_dir=None, seeds=SEEDS, threads=8, as_of=None, allow_stale=False):
+    """每日重训用这个: 用截止到 as_of(默认昨天)的数据训练，预测它之后 7 天。
+    明细里如果已经有今天的零散数据，默认不会被用到(今天还没过完)。
+    数据没补到截止日时默认直接报错(缺的日子会被当成没有出库，预测没有意义)；确实要跑就传 allow_stale=True。"""
+    as_of = pd.Timestamp(as_of) if as_of is not None else pd.Timestamp.today().normalize() - pd.Timedelta(days=1)
+    pr = build_panel(data_dir, extend_days=H, as_of=as_of)
+    if pr["last_data"] < as_of:
+        msg = f"数据只到 {pr['last_data'].date()}，不到截止日 {as_of.date()}。缺的日子会被当成没有出库，预测没有意义"
+        if not allow_stale:
+            raise ValueError(msg + "。把明细补到截止日再跑，或者传 allow_stale=True")
+        print("注意: " + msg, flush=True)
+    cutoff = len(pr["idx"]) - H - 1                               # as_of 在面板里的行号
     return predict_at(pr, fit_at(pr, cutoff, seeds=seeds, threads=threads))
 
 
@@ -198,6 +210,8 @@ if __name__ == "__main__":
     ap.add_argument("cmd", choices=["backtest", "predict", "selfcheck"])
     ap.add_argument("--data-dir", default=None, help="两份出库明细所在的目录(默认 data/ 或环境变量 PICK_DATA_DIR)")
     ap.add_argument("--threads", type=int, default=8)
+    ap.add_argument("--as-of", default=None, help="predict 专用: 截止日(YYYY-MM-DD)，默认昨天")
+    ap.add_argument("--allow-stale", action="store_true", help="predict 专用: 数据没补到截止日也照样跑")
     a = ap.parse_args()
     t0 = time.time()
     if a.cmd == "selfcheck":
@@ -211,7 +225,7 @@ if __name__ == "__main__":
             print(f"种子 {r.种子}: 模型 {pc(r.逐个商品)} / {pc(r.全店)}   规则(近56天平均) {pc(r.规则_逐个商品)} / {pc(r.规则_全店)}", flush=True)
         print(f"平均: 模型 {pc(T['逐个商品'].mean())} / {pc(T['全店'].mean())}   规则 {pc(T['规则_逐个商品'].mean())} / {pc(T['规则_全店'].mean())}   ({time.time() - t0:.0f}s)")
     else:
-        out = predict_next7(a.data_dir, threads=a.threads).sort_values("pred_7d", ascending=False)
+        out = predict_next7(a.data_dir, threads=a.threads, as_of=a.as_of, allow_stale=a.allow_stale).sort_values("pred_7d", ascending=False)
         f = HERE / "output" / f"next7_{STORE}_{out['cutoff'].iloc[0].date()}.csv"
         f.parent.mkdir(exist_ok=True)
         out.to_csv(f, index=False, encoding="utf-8-sig")

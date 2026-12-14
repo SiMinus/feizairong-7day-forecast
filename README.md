@@ -48,19 +48,28 @@ pip install -r requirements.txt
 
 python final_model.py selfcheck     # 约 15 秒：核对训练代码和回测一致、补日历不改特征
 python final_model.py backtest      # 约 10 分钟：复现 29.5% / 18.2%
-python final_model.py predict       # 训练并预测之后 7 天，结果写到 output/
+python final_model.py predict       # 用截止到昨天的数据训练，预测之后 7 天，结果写到 output/
+python final_model.py predict --as-of 2026-11-10    # 数据还没补到昨天时，指定截止日
 ```
+
+`predict` 在数据没补到截止日时会直接报错（缺的日子会被当成没有出库，预测没有意义）。
 
 ## 每日重训怎么接
 
-每天把出库明细补到昨天，然后：
+每天把两份出库明细补到昨天（`pick_raw_2025.tsv` 是 2025 年全年，不用动；每天往 `pick_raw.tsv` 追加），然后：
 
 ```python
 from final_model import predict_next7
 
-pred = predict_next7()                      # 读 data/ 下的明细
+pred = predict_next7()                      # 用截止到昨天的数据训练，预测之后 7 天；读 data/ 下的明细
 # pred = predict_next7("/某个目录/data")     # 或者指定目录
+# pred = predict_next7(as_of="2026-11-10")   # 或者指定截止日
 ```
+
+- **数据没补到截止日会直接报错**，不会悄悄给出一个没意义的预测。确定要跑可以加 `allow_stale=True`。
+- **明细里已经有今天的零散数据也没关系**，默认只用截止日（昨天）及以前的。
+- **明细文件一更新，缓存自动作废、重读**，不用手动清理。
+- 每次训练加预测大约 15 秒（8 线程）。
 
 返回每个商品一行：
 
@@ -77,7 +86,7 @@ pred = predict_next7()                      # 读 data/ 下的明细
 
 ## 注意
 
-- **数据要补到昨天**。数据停在几天前的话，预测窗口是从数据最后一天往后算的，程序会打印提醒。
+- **数据要每天补到昨天**。补数据这一步不在这个仓库里；数据没到位时 `predict_next7` 会报错。
 - **节假日表要维护**。`common.py` 里的 `HOL`（放假安排）和 `WORK_WEEKENDS`（调休上班的周末）只录到 2026 年，跨年之前要补上下一年的，否则日历特征会出错。
 - **每天跑和每周跑不是一回事**。回测是固定星期二当截止日、每周一次；每天重训用的是同一个模型，只是多跑几次，没有单独回测过。
 - **新商品前 28 天没有预测**（历史不满 28 天的不参与）。

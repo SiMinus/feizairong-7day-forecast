@@ -7,6 +7,7 @@
 这个文件不改 common.py: extra_feats() 返回 {特征名: (天数, 序列数) 矩阵}, 由调用方塞进 pr["F"]。
 """
 import csv
+import json
 from pathlib import Path
 
 import numpy as np
@@ -55,22 +56,29 @@ if "unit" not in common.CATS:
 
 
 def load_unit_long():
-    """出库明细长表, 多带一列单位编码。第一次读两份 tsv, 之后读缓存。"""
+    """出库明细长表, 多带一列单位编码。
+    第一次读两份 tsv, 之后读缓存; 两份 tsv 只要有一份更新了(大小或修改时间变了), 缓存作废、重读 —— 每天补完数据必须重读。"""
     f = D / "unit_long_cache.parquet"
-    if f.exists():
+    src = [common.DATA / fn for fn in ("pick_raw_2025.tsv", "pick_raw.tsv")]
+    stamp = json.dumps({p.name: [p.stat().st_size, p.stat().st_mtime_ns] for p in src}, sort_keys=True)
+    side = f.with_suffix(".json")
+    if f.exists() and side.exists() and side.read_text() == stamp:
         return pd.read_parquet(f)
     cols = ["receive_date", "item_code", "item_name", "actual_qty", "stock_unit", "customer"]
     parts = []
-    for fn in ("pick_raw_2025.tsv", "pick_raw.tsv"):
-        x = pd.read_csv(common.DATA / fn, sep="\t", dtype=str, na_values=["NULL", ""], quoting=csv.QUOTE_NONE,
-                        usecols=cols)
+    for p in src:
+        x = pd.read_csv(p, sep="\t", dtype=str, na_values=["NULL", ""], quoting=csv.QUOTE_NONE, usecols=cols)
         parts.append(x)
     raw = pd.concat(parts, ignore_index=True)
     Lu = pd.DataFrame({"ds": pd.to_datetime(raw["receive_date"].str[:10]), "store": common.norm_name(raw["customer"]),
                        "item": raw["item_code"].astype(str), "item_name": raw["item_name"], "qty": pd.to_numeric(raw["actual_qty"], errors="coerce"),
                        "unit": raw["stock_unit"].map(UNIT_CODE)})
     Lu = Lu[Lu["qty"] > 0]
-    Lu.to_parquet(f, index=False)
+    try:                                                   # 目录不让写也没关系, 只是每次都要重读
+        Lu.to_parquet(f, index=False)
+        side.write_text(stamp)
+    except OSError:
+        pass
     return Lu
 
 
