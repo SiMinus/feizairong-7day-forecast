@@ -1,0 +1,9 @@
+# 出库明细(业务数据)不上传；天气是公开数据，保留
+data/*
+!data/wx_shanghai_daily.csv
+
+output/
+__pycache__/
+*.pyc
+*.parquet
+.DS_Store
