@@ -6,6 +6,19 @@
   - 滚动回测: 每 7 天一个截止日, 每个截止日重新训练一次。
   - 训练时只用「答案在截止日之前就完整结束」的行 (第 t 行的答案是 t+1 ~ t+7, 所以要求 t+7 <= 截止日)。
   - 同一行上同时算出几条最笨的规则, 和模型比。
+
+2026-12-18 更正(外部审计查出, 见 test_features.py):
+  - lag(a, 0) 原来返回全 0, 现在返回原数组。
+  - 「近 8 个完整周」原来取的是第 2~9 周, 漏了刚结束的那一周。
+  - 窗口特征统一成「只用商品实际存在的日子来算」, 原来把商品还不存在的日子当成 0, 新上市商品的这些值被摊低:
+      近 56 天 / 近 84 天合计(存在不满 w 天的, 按存在的天数折算成 w 天的量)、同星期前 8 周平均(只看出现过的那几次)、
+      近 8 周中位数和波动(只用整周都在第一次出库之后的周)、指数加权日均(从第一次出库那天开始算)。
+      对照规则「近 56 天平均」「同星期前 8 周平均」跟着变。存在满 84 天的商品, 这些特征的值不变; 指数加权那一项,
+      起点从「日历第一天的 0」换成「第一次出库那天的量」, 新上市头几个月会有差别, 三四个月后和原来几乎一样。
+  - 选商品原来按全部历史一次筛「出库满 10 天」, 回到过去的截止日等于提前知道哪些商品以后会常出库;
+    现在面板里出过库的商品都在, 由 prep() 按「到这一天为止已经出库满 10 天」逐天判断。
+  - 上市天数原来少算一天(life_rate / life_freq)。  - prev_gap 原来恒为 0。
+  - 2026 年春节的结束日期原来到 2 月 22 日, 应为 2 月 23 日。
 """
 import csv
 import os
@@ -23,10 +36,14 @@ DATA = Path(os.environ.get("PICK_DATA_DIR", HERE / "data"))
 ROOT = DATA.parent
 D = DATA
 
+# 特征代码的版本号: 只要改了任何一个特征、目标或对照规则的算法, 就要改它。
+# 存下来的预测文件带着这个号; 读回来做对比之前要先对版本、逐格对规则、再用现在的代码重训最后一个窗口对预测(见 16_best_after_fix.py)。
+FEATURE_VERSION = "2026-12-18.2"      # 第 2 版: 窗口特征只用商品实际存在的日子来算(更正记录见文件开头)
+
 # 节假日(国务院放假安排) 和 调休上班的周末
 HOL = {
     "元旦": [("2025-01-01", "2025-01-01"), ("2026-01-01", "2026-01-03"), ("2027-01-01", "2027-01-03")],
-    "春节": [("2025-01-28", "2025-02-04"), ("2026-02-15", "2026-02-22"), ("2027-02-05", "2027-02-13")],
+    "春节": [("2025-01-28", "2025-02-04"), ("2026-02-15", "2026-02-23"), ("2027-02-05", "2027-02-13")],     # 2026-12-18 更正: 2026 年是 2 月 15 日 ~ 23 日共 9 天, 原来少写了 23 日
     "清明": [("2025-04-04", "2025-04-06"), ("2026-04-04", "2026-04-06"), ("2027-04-03", "2027-04-05")],
     "劳动节": [("2025-05-01", "2025-05-05"), ("2026-05-01", "2026-05-05"), ("2027-05-01", "2027-05-05")],
     "端午": [("2025-05-31", "2025-06-02"), ("2026-06-19", "2026-06-21"), ("2027-06-09", "2027-06-09")],
@@ -83,10 +100,13 @@ FEATURE_CN = {
 
 # ----------------------------------------------------------------- 小工具
 def lag(a, k):
-    """整体往下挪 k 行"""
+    """整体往下挪 k 行: 第 t 行拿到的是第 t-k 行的值, 最前面 k 行是 0。k = 0 时就是它本身。
+    (2026-12-18 更正: 原来 k = 0 时返回的是全 0)"""
     o = np.zeros_like(a)
     if k:
         o[k:] = a[:-k]
+    else:
+        o[...] = a
     return o
 
 
@@ -125,6 +145,35 @@ def safe_div(a, b):
     return a / np.where(b > 0, b, np.nan)
 
 
+def exist_sum(Z, first, w):
+    """近 w 天合计 —— 只按商品实际存在的日子算。
+    商品在窗口里存在的天数不足 w 天时(新上市不久, 或者窗口伸到了日历开头之前), 按存在的天数折算成 w 天的量:
+        合计 = 存在的这些天的合计 × w ÷ 存在的天数
+    存在满 w 天的商品, 结果和普通的「近 w 天合计」完全一样; 第一次出库之前是 0。
+    (2026-12-18 更正: 原来直接把还不存在的日子当成 0, 新上市商品的合计被摊低, 近 28 天日均 ÷ 近 56 天日均 看着像在猛涨)"""
+    A = np.arange(Z.shape[0])
+    n = Z.shape[1]
+    cum = np.vstack([np.zeros((1, n)), np.cumsum(Z, axis=0)])
+    days = np.clip(A[:, None] - np.maximum(first[None, :], A[:, None] - w + 1) + 1, 0, w)     # 窗口里已经存在的天数
+    col = np.arange(n)[None, :]
+    s = cum[A[:, None] + 1, col] - cum[A[:, None] + 1 - days, col]                             # 存在的这些天的合计
+    return np.where(days > 0, s * (w / np.maximum(days, 1)), 0.0)
+
+
+def ewm_from_first(Z, first, has, span):
+    """指数加权日均(跨度 span 天), 从商品第一次出库那天开始算, 当天的出库量作为起点; 第一次出库之前是 NaN。
+    递推式和 pandas 的 ewm(span=sp, adjust=False) 一样, 只是不把商品还不存在的日子算进来。
+    (2026-12-18 更正: 原来从日历第一天开始算, 新上市商品的值被起点那一串 0 拉低)"""
+    a = 2.0 / (span + 1)
+    e = np.full(Z.shape, np.nan)
+    prev = np.full(Z.shape[1], np.nan)
+    for t in range(Z.shape[0]):
+        prev = np.where(has & (t > first), prev + a * (Z[t] - prev), prev)
+        prev = np.where(has & (t == first), Z[t], prev)
+        e[t] = prev
+    return e
+
+
 # ----------------------------------------------------------------- 数据
 def norm_name(s):
     """店名里的括号有全角/半角两种写法, 统一一下"""
@@ -147,22 +196,35 @@ def load_long():
     return L, name
 
 
-def wide(L, stores, min_item_days=10, max_items=None, full_stores=()):
-    """某几家店 -> 完整日历 x 序列 的矩阵(列是 (店, 商品)); 至少下过 min_item_days 次单的商品才要"""
+def wide(L, stores, min_item_days=10, max_items=None, full_stores=(), rank_until="backtest"):
+    """某几家店 -> 完整日历 x 序列 的矩阵(列是 (店, 商品)); 出过库的商品都要。
+    「至少出库满 min_item_days 天才参与预测」这条规则不在这里筛: 那样是用全部历史判断的, 回到过去的截止日时,
+    等于提前知道哪些商品以后会常出库。它记在 P.attrs 里, 由 prep() 按「到这一天为止已经出库满几天」逐天判断。
+    出过库的商品都留在面板里, 全店整体的那些特征(全店前 7 天日均等)才是真正的全店合计。
+    (2026-12-18 更正: 原来在这里按全部历史一次筛掉出库不满 10 天的商品)
+    max_items:   每家店最多留多少个商品(辅助训练的店商品太多时用), 按出库量从大到小挑; full_stores 里的店不受限制。
+                 候选商品和排名都只看回测开始之前的数据 —— 最后一天往前 52 周(52 周回测的第一个截止日正好在这一天), 也可以用
+                 rank_until 指定截止到哪一天: 只从到那一天为止已经出过库的商品里挑, 不够 max_items 个就只留这些;
+                 那之前没有出过库的店, 一个也不挑。回测超过 52 周的话要自己把 rank_until 往前调。
+    (2026-12-18 更正两次: 原来按全部历史的出库量排名; 改成只看回测前的数据之后, 候选商品仍然来自全部数据, 那时还没上市的也会被挑进来)"""
     d = L[L["store"].isin(stores)]
     idx = pd.date_range(d["ds"].min(), d["ds"].max(), freq="D")
     W = d.pivot_table(index="ds", columns=["store", "item"], values="qty", aggfunc="sum").reindex(idx)
-    W = W.loc[:, (W > 0).sum(0).values >= min_item_days]
     if max_items:
+        until = idx.max() - pd.Timedelta(days=364) if rank_until == "backtest" else pd.Timestamp(rank_until)
+        before = d[d["ds"] <= until].groupby(["store", "item"])["qty"].sum()     # 回测开始之前每个 (店, 商品) 的出库量
         keep = []
         for s in stores:
             if s in full_stores:                                   # 这些店不限制商品数(比如要评估的那家店)
                 keep += [(s, i) for i in W[s].columns]
-            else:
-                keep += [(s, i) for i in W[s].sum().sort_values(ascending=False).index[:max_items]]
+            elif s in before.index.get_level_values(0):
+                rank = before[s].sort_values(ascending=False)              # 候选: 到这一天为止已经出过库的商品
+                keep += [(s, i) for i in rank.index[:max_items]]
         W = W[keep]
     P = W.astype(float).fillna(0.0)                    # 没出库的日子补 0
-    return P.mask((P > 0).cumsum() == 0)                      # 首次出库之前是 NaN, 之后没出库的日子是 0
+    P = P.mask((P > 0).cumsum() == 0)                  # 首次出库之前是 NaN, 之后没出库的日子是 0
+    P.attrs["min_item_days"] = min_item_days
+    return P
 
 
 # ----------------------------------------------------------------- 日历
@@ -349,18 +411,28 @@ def make_features(P, grp, itm):
     def put(k, v):
         F[k] = np.asarray(v, dtype=np.float32)
 
+    first = np.argmax(O > 0, axis=0); has = O.sum(axis=0) > 0        # 每个商品第一次出库的行号 / 有没有出库过
+
     # 近期滞后
     for k in (1, 2, 3):
         put(f"q{k}", lag(Z, k))
-    for w in (7, 14, 28, 56, 84):
+    for w in (7, 14, 28):
         put(f"s{w}", rsum(Z, w))
+    for w in (56, 84):
+        put(f"s{w}", exist_sum(Z, first, w))                         # 只按商品实际存在的日子算, 见 exist_sum
     for w in (7, 14, 28):
         put(f"n{w}", rsum(O, w))
     # 星期规律: W4[t] = 之前 4 周里与第 t 天同一个星期几的出库量平均, 不含第 t 天本身, 只用到 t-7 及更早的数据。
     # 所以站在截止日 t 往后看, 未来第 k 天(t+k)的这个值现在就能算出来。
     # 2026-12-10 更正: 原来写的是 Z + lag(Z,7) + lag(Z,14) + lag(Z,21), 含当天, 等于把未来 7 天的出库量算进了特征。
     W4 = (lag(Z, 7) + lag(Z, 14) + lag(Z, 21) + lag(Z, 28)) / 4
-    W8 = sum(lag(Z, 7 * j) for j in range(1, 9)) / 8
+    # 同星期前 8 周平均: 只看这个星期几在商品第一次出库之后出现过的那几次(不满 8 次就按实际的次数平均)
+    num = np.zeros_like(Z); den = np.zeros_like(Z)
+    for j in range(1, 9):
+        okj = (A[:, None] - 7 * j) >= first[None, :]
+        num += np.where(okj, lag(Z, 7 * j), 0.0); den += okj
+    with np.errstate(invalid="ignore", divide="ignore"):
+        W8 = np.where(den > 0, num / np.maximum(den, 1), np.nan)
     w4 = [lead_known(W4, k) for k in range(1, 8)]
     for k in range(1, 8):
         put(f"wk{k}", w4[k - 1])
@@ -374,22 +446,33 @@ def make_features(P, grp, itm):
     put("trend2", safe_div(F["r28"], F["r56"]))
     put("freq28", F["n28"] / 28)
     # 下单节奏
-    last = np.maximum.accumulate(np.where(O > 0, A[:, None], -1), axis=0)
+    last = np.maximum.accumulate(np.where(O > 0, A[:, None], -1), axis=0)         # 到第 t 天为止(含当天)最近一次出库是哪一天
     with np.errstate(invalid="ignore"):
-        gap = np.where(last >= 0, A[:, None] - last, np.nan)                  # 当天有出库时 = 距上一单隔了几天
+        gap = np.where(last >= 0, A[:, None] - last, np.nan)                      # 距上一次出库过了几天(当天出库就是 0)
     put("dsl", np.minimum(gap, 35))
     put("last_qty", pd.DataFrame(np.where(O > 0, Z, np.nan)).ffill().values)
-    put("prev_gap", np.minimum(pd.DataFrame(np.where(O > 0, gap, np.nan)).ffill().values, 35))
+    # 上一个下单间隔 = 最近两次出库之间隔了几天。只在出库日当天算得出来(那天之前的上一次出库), 之后沿用
+    # (2026-12-18 更正: 原来取的是出库当天的 gap, 而当天 gap 恒为 0, 所以这个特征一直是 0)
+    last1 = np.vstack([np.full((1, n), -1), last[:-1]])                            # 到前一天为止最近的一次出库
+    last2 = np.maximum.accumulate(np.where(O > 0, last1, -1), axis=0)             # 最近一次出库之前的那一次出库
+    with np.errstate(invalid="ignore"):
+        pg = np.where((O > 0) & (last2 >= 0), last - last2, np.nan)
+    put("prev_gap", np.minimum(pd.DataFrame(pg).ffill().values, 35))
     put("avg_size28", safe_div(F["s28"], F["n28"]))
     # 「平时卖多少」的另外几种估法
-    Df = pd.DataFrame(Z)
     for sp in (7, 14, 28):
-        put(f"e{sp}", Df.ewm(span=sp, adjust=False).mean().values)
+        put(f"e{sp}", ewm_from_first(Z, first, has, sp))                       # 从第一次出库那天开始算, 见 ewm_from_first
+    # 最近 8 个完整周的中位数和波动: 第 0 周 = 刚结束的那一周(t-6 ~ t)。只用整周都在商品第一次出库之后的那些周,
+    # 商品还不存在的周不参与(不当成 0), 和 posblk8、可用周数是一个口径。
+    # (2026-12-18 更正两次: 先是 range(1, 9) 取成了第 2~9 周; 改对位置后仍把不存在的周当成 0)
     wk = rsum(Z, 7)
-    wlag = np.stack([lag(wk, 7 * j) for j in range(1, 9)])                    # 之前 8 个完整周
-    put("med8", np.median(wlag, axis=0))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        put("cv8", wlag.std(axis=0) / np.where(wlag.mean(axis=0) > 0, wlag.mean(axis=0), np.nan))
+    Wk = np.stack([lag(wk, 7 * j) for j in range(8)])
+    V = np.stack([(A[:, None] - 7 * j - 6) >= first[None, :] for j in range(8)])
+    wv = np.where(V, Wk, np.nan)
+    with np.errstate(all="ignore"):
+        put("med8", np.nanmedian(wv, axis=0))
+        mw = np.nanmean(wv, axis=0)
+        put("cv8", np.where(V.sum(0) >= 2, np.nanstd(wv, axis=0) / np.where(mw > 0, mw, np.nan), np.nan))
     cr, tsb_rate, tsb_p, tsb_q = croston_feats(Z)
     put("cr_rate", cr); put("tsb_rate", tsb_rate); put("tsb_p", tsb_p); put("tsb_q", tsb_q)
     # 同一家店
@@ -433,14 +516,14 @@ def make_features(P, grp, itm):
     put("hz_pred", hz_q); put("hz_n", hz_n); put("hz_p1", hz_p1)                 # 商品: 推演的 7 天量、预计下几天单、明天下单概率
     put("store_hz_pred", per_store(shz_q)); put("store_hz_n", per_store(shz_n))  # 全店: 推演的 7 天量、预计下几天单
     # 序列自身
-    first = np.argmax(O > 0, axis=0); has = O.sum(axis=0) > 0
-    age = (A[:, None] - first[None, :]).astype(float); age[:, ~has] = np.nan
+    age = (A[:, None] - first[None, :]).astype(float); age[:, ~has] = np.nan    # 距第一次出库过了几天(第一次出库那天是 0)
     put("age", age)
     cz = np.cumsum(Z, axis=0); cn = np.cumsum(O, axis=0)
-    put("life_rate", safe_div(cz, age))
+    listed = age + 1                                                              # 上市几天: 第一次出库那天算第 1 天
+    put("life_rate", safe_div(cz, listed))                                       # (2026-12-18 更正: 原来分母是 age, 少算一天)
     put("life_avg_size", safe_div(cz, cn))
     put("life_wknd", safe_div(np.cumsum(Z * (dow[:, None] >= 5), axis=0), cz))
-    put("life_freq", safe_div(cn, age))
+    put("life_freq", safe_div(cn, listed))
     # 整箱多少件: 每个商品截至第 t 天, 历次出库量的最大公约数。一天一天往累计, 只用 <= t 的数据。
     # (2026-12-10 更正: 原来是用全部历史一次算出一个数, 带一点未来信息)
     g = np.zeros(n, dtype=np.int64)
@@ -459,8 +542,13 @@ def make_features(P, grp, itm):
     return F, Z, O
 
 
-def prep(P, min_hist=28):
-    """造好全部特征 + 目标 + 基线。P 的列是 (店, 商品) 的两层索引。"""
+def prep(P, min_hist=28, min_item_days=None):
+    """造好全部特征 + 目标 + 基线。P 的列是 (店, 商品) 的两层索引。
+    哪些格子能用(valid[t, c]): 到第 t 天为止已经出库满 min_item_days 天(只看第 t 天及以前的), 并且第一次出库之后至少过了 min_hist 天。
+    min_item_days 没传的话, 用 wide() 记在 P.attrs 里的那个(默认 10)。
+    (2026-12-18 更正: 原来只看「第一次出库之后过了 28 天」, 而面板又是按全部历史筛的, 所以当时出库还不满 10 天的商品也被拿来预测)"""
+    if min_item_days is None:
+        min_item_days = P.attrs.get("min_item_days", 10)
     st = P.columns.get_level_values(0).to_numpy()
     it = P.columns.get_level_values(1).to_numpy()
     stores, grp = np.unique(st, return_inverse=True)
@@ -469,13 +557,15 @@ def prep(P, min_hist=28):
     T, n = Z.shape
     A = np.arange(T)
     first = np.argmax(O > 0, axis=0)
-    valid = (A[:, None] >= first[None, :] + min_hist) & (O.sum(axis=0) > 0)[None, :]     # 至少有 28 天历史
+    days_so_far = np.cumsum(O, axis=0)                       # [t, c] = 到第 t 天为止(含当天)一共出库过几天
+    valid = (A[:, None] >= first[None, :] + min_hist) & (days_so_far >= min_item_days)
     cz7 = np.cumsum(np.vstack([np.zeros((1, n)), Z]), axis=0)
     y = np.full((T, n), np.nan)
     y[:-7] = cz7[8:] - cz7[1:-7]                                              # 目标: t+1 ~ t+7 的合计
     B = {"m4": F["s28"] / 4, "m8": F["s56"] / 8, "swm4": F["swm4"], "swm8": F["swm8"], "s7": F["s7"],
-         "med4": np.median(np.stack([lag(rsum(Z, 7), 7 * j) for j in range(4)]), axis=0), "hz": F["hz_pred"]}
-    return dict(P=P, idx=P.index, stores=stores, grp=grp, items=items, itm=itm, F=F, y=y, Z=Z, O=O, valid=valid, B=B)
+         "med4": np.median(np.stack([lag(rsum(Z, 7), 7 * j) for j in range(4)]), axis=0), "hz": F["hz_pred"]}   # 近 4 周中位数: 最近 4 个完整周
+    return dict(P=P, idx=P.index, stores=stores, grp=grp, items=items, itm=itm, F=F, y=y, Z=Z, O=O, valid=valid, B=B,
+                min_item_days=min_item_days)
 
 
 # ----------------------------------------------------------------- 回测

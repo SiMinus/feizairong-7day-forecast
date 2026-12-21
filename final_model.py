@@ -6,7 +6,9 @@
 模型学的是「未来 7 天是平时水平的几倍」: 目标和数量类特征都除以平时水平(同星期前 4 周平均)，再按平时水平加权；损失用 Tweedie。
 
 52 周滚动回测(2025-11-12 ~ 2026-11-10，每周重训，3 组随机种子各跑一遍再取平均):
-    模型 29.5% / 18.2%(逐个商品 / 全店的 WAPE)；最好的简单规则「近 56 天平均」是 35.0% / 25.6%。
+    模型 29.3% / 18.0%(逐个商品 / 全店的 WAPE)；最好的简单规则「近 56 天平均」是 34.8% / 25.7%。
+参与预测的商品: 到截止日为止出库满 10 天、并且第一次出库后满 28 天(只看截止日及以前的数据)。按窗口算的特征只用商品实际存在的日子。
+(2026-12-18 用 Codex 检查出几处公式错误, 12-21 更正并重跑; Codex 优化前(12-15 版本)是 29.5% / 18.2%; 对比见 README)
 
 用法(命令行):
     python final_model.py backtest    复现上面的回测(约 10 分钟)
@@ -171,16 +173,30 @@ def predict_next7(data_dir=None, seeds=SEEDS, threads=8, as_of=None, allow_stale
 
 
 # ----------------------------------------------------------------- 回测和核对
-def backtest(seed_sets=SEED_SETS, threads=8, pr=None):
-    """52 周滚动回测(每周重训)，每组种子跑一遍。用 common.evalp —— 和当初选出这个配置的是同一套回测代码"""
+def backtest(seed_sets=SEED_SETS, threads=8, pr=None, save=True):
+    """52 周滚动回测(每周重训)，每组种子跑一遍。用 common.evalp —— 和当初选出这个配置的是同一套回测代码。
+    前 26 周、后 26 周分开报；每组种子的逐周预测存到 output/backtest_<种子>.parquet"""
     pr = pr or build_panel()
     rows = []
     for sd in seed_sets:
         R = common.evalp(pr, FEATS, PARAMS, n_weeks=NW, refit_every=1, train_step=1, ratio=True, seeds=list(sd),
                          target=STORE, threads=threads)
+        R.attrs = {}
+        if save:
+            (HERE / "output").mkdir(exist_ok=True)
+            R.to_parquet(HERE / "output" / f"backtest_{'-'.join(map(str, sd))}.parquet", index=False)
+        wk = sorted(R["t"].unique())
+        first, last = R["t"].isin(wk[:26]).values, R["t"].isin(wk[26:]).values
+
+        def w(mask):
+            st = R[mask].groupby("t")[["y", "ml"]].sum()
+            return ((np.abs(R.loc[mask, "ml"] - R.loc[mask, "y"]).sum() / R.loc[mask, "y"].sum()),
+                    (np.abs(st["ml"] - st["y"]).sum() / st["y"].sum()))
+
         s = common.score(R)
         rows.append(dict(种子="-".join(map(str, sd)), 逐个商品=s.loc["ml", "逐个商品"], 全店=s.loc["ml", "全店"],
-                         规则_逐个商品=s.loc["m8", "逐个商品"], 规则_全店=s.loc["m8", "全店"]))
+                         规则_逐个商品=s.loc["m8", "逐个商品"], 规则_全店=s.loc["m8", "全店"],
+                         前26周=w(first), 后26周=w(last), 商品周数=len(R), 商品数=R["item"].nunique()))
     return pd.DataFrame(rows)
 
 
@@ -222,8 +238,12 @@ if __name__ == "__main__":
         T = backtest(threads=a.threads, pr=build_panel(a.data_dir))
         pc = lambda v: f"{v:.1%}"
         for r in T.itertuples():
-            print(f"种子 {r.种子}: 模型 {pc(r.逐个商品)} / {pc(r.全店)}   规则(近56天平均) {pc(r.规则_逐个商品)} / {pc(r.规则_全店)}", flush=True)
-        print(f"平均: 模型 {pc(T['逐个商品'].mean())} / {pc(T['全店'].mean())}   规则 {pc(T['规则_逐个商品'].mean())} / {pc(T['规则_全店'].mean())}   ({time.time() - t0:.0f}s)")
+            print(f"种子 {r.种子}: 模型 {pc(r.逐个商品)} / {pc(r.全店)}   前26 {pc(r.前26周[0])} / {pc(r.前26周[1])}   后26 {pc(r.后26周[0])} / {pc(r.后26周[1])}"
+                  f"   规则(近56天平均) {pc(r.规则_逐个商品)} / {pc(r.规则_全店)}   ({r.商品周数} 个商品周, {r.商品数} 个商品)", flush=True)
+        print(f"平均: 模型 {pc(T['逐个商品'].mean())} / {pc(T['全店'].mean())}   前26 {pc(T['前26周'].map(lambda v: v[0]).mean())} / {pc(T['前26周'].map(lambda v: v[1]).mean())}"
+              f"   后26 {pc(T['后26周'].map(lambda v: v[0]).mean())} / {pc(T['后26周'].map(lambda v: v[1]).mean())}"
+              f"   规则 {pc(T['规则_逐个商品'].mean())} / {pc(T['规则_全店'].mean())}   ({time.time() - t0:.0f}s)")
+        T.to_csv(HERE / "output" / "backtest_summary.csv", index=False, encoding="utf-8-sig")
     else:
         out = predict_next7(a.data_dir, threads=a.threads, as_of=a.as_of, allow_stale=a.allow_stale).sort_values("pred_7d", ascending=False)
         f = HERE / "output" / f"next7_{STORE}_{out['cutoff'].iloc[0].date()}.csv"
